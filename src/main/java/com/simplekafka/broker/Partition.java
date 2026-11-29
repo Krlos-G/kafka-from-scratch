@@ -19,8 +19,8 @@ public class Partition {
     private static final int INDEX_ENTRY_SIZE = 16; // 8 bytes do offset + 8 bytes da posição
 
     private final int id;
-    private int leader;
-    private List<Integer> followers;
+    private volatile int leader;
+    private volatile List<Integer> followers;
     private final String baseDir; // pasta da partição
     private final AtomicLong nextOffset; // offset que a proxima mensagem vai receber
     private final ReadWriteLock lock;
@@ -50,7 +50,6 @@ public class Partition {
     public int getLeader() {
         return leader;
     }
-
     public List<Integer> getFollowers() {
         return followers;
     }
@@ -61,6 +60,14 @@ public class Partition {
 
     public long getNextOffset() {
         return nextOffset.get();
+    }
+
+    public void setLeader(int leader) {
+        this.leader = leader;
+    }
+
+    public void setFollowers(List<Integer> followers) {
+        this.followers = followers;
     }
 
     private void initialize() throws IOException {

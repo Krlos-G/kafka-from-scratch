@@ -412,6 +412,18 @@ public class SimpleKafkaBroker {
     public void loadTopic(String topic) throws Exception {
 
         if (topics.containsKey(topic)) {
+            for (Partition p : topics.get(topic).values()) {
+                String state = zkClient.getData("/topics/" + topic + "/partitions/"+ p.getId() + "/state");
+                String [] parts = state.split(":");
+                int leader = Integer.parseInt(parts[0]);
+                List<Integer> replicas = new ArrayList<>();
+                for (String r : parts[1].split(",")) replicas.add(Integer.parseInt(r));
+                p.setLeader(leader);
+                List<Integer> followers = new ArrayList<>(replicas);
+                followers.remove(Integer.valueOf(leader));
+                p.setFollowers(followers);
+            }
+            LOGGER.info("Refreshed leaders for topic " + topic);
             return;
         }
         Map<Integer, Partition> localPartitions = new ConcurrentHashMap<>();
@@ -447,6 +459,50 @@ public class SimpleKafkaBroker {
             }
         }
         LOGGER.info("Loaded " + topicNames.size() + " existing  topics");
+    }
+
+    private void rebalancePartitions() {
+        if (!isController.get()) {
+            return;
+        }
+        try {
+            for (String topic : zkClient.getChildren("/topics")) {
+                boolean changed = false;
+                for (String pid : zkClient.getChildren("/topics/" + topic + "/partitions")) {
+                    int partitionId = Integer.parseInt(pid);
+                    String state = zkClient.getData("/topics/" + topic + "/partitions/" + pid + "/state");
+                    String [] parts = state.split(":");
+                    int leader = Integer.parseInt(parts[0]);
+                    List<Integer> replicas = new ArrayList<>();
+                    for (String r : parts[1].split(",")) replicas.add(Integer.parseInt(r));
+
+                    if (clusterMetadata.containsKey(leader)) {
+                        continue;
+                    }
+                    int newLeader = -1;
+                    for (int r : replicas) {
+                        if (clusterMetadata.containsKey(r)) {
+                            newLeader = r;
+                            break;
+                        }
+                    }
+                    if (newLeader == -1) {
+                        LOGGER.severe("Partition: " + pid + " of " + topic.toString() + " is OFFLINE: no live replicas");
+                        continue;
+                    }
+                    state = newLeader + ":" + parts[1];
+                    zkClient.createPersistentNode("/topics/" + topic + "/partitions/" + pid + "/state", state);
+                    LOGGER.info("Partition " + pid + " of " + topic + ": " + leader + " -> " + newLeader);
+                    changed = true;
+                }
+                if (changed) {
+                    loadTopic(topic);
+                    notifyBrokers(topic);
+                }
+            }
+        } catch (Exception e) {
+            LOGGER.log(Level.SEVERE, "Failed to rebalance partitions", e);
+        }
     }
 
     private void handleReplicateRequest(SocketChannel clientChannel, ByteBuffer buffer) throws IOException {
@@ -547,6 +603,9 @@ public class SimpleKafkaBroker {
                 }
             }
             clusterMetadata.keySet().removeIf(id -> !brokersIds.contains(String.valueOf(id)));
+            if (isController.get()) {
+                rebalancePartitions();
+            }
             LOGGER.info("Brokers in cluster: " + clusterMetadata.keySet());
         } catch (Exception e) {
             LOGGER.log(Level.SEVERE, "Error handling broker change", e);
@@ -575,6 +634,7 @@ public class SimpleKafkaBroker {
             if (becameController) {
                 isController.set(true);
                 LOGGER.info("Broker " + brokerId + " is now the CONTROLLER");
+                rebalancePartitions();
             } else {
                 // Watch for controller changes
                 LOGGER.info("Broker " + brokerId + " is not the controller");
@@ -611,7 +671,7 @@ public class SimpleKafkaBroker {
         zkClient.watchChildren("/brokers/ids", this::onBrokersChanged);
     }
 
-    private void  notifyBrokers(String topic) {
+    private void notifyBrokers(String topic) {
 
         for  (BrokerInfo b : clusterMetadata.values()) {
             if  (b.getId() == brokerId) {

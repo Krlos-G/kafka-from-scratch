@@ -24,10 +24,96 @@ public class Main {
         }
     }
 
-    public static void main(String[] args) throws IOException {
-        // pré-requisito: Broker 1 (9091) e Broker 2 (9092) rodando e o tópico "pedidos" criado
-        // (partição 0 → líder 1, partição 1 → líder 2)
+    public static void main(String[] args) throws Exception {
+        failover();
+        // testesBasicos();
+    }
 
+    // Stage 5b: o líder da partição 0 cai e o broker 2 assume
+    // pré-requisito: pasta data/ apagada, Broker 1 e Broker 2 rodando, partição 0 com líder 1
+    static void failover() throws Exception {
+        System.out.println("=== 1. Líderes atuais ===");
+        printLeaders(9091);
+        Protocol.PartitionMetadata p0 = partition0(9091);
+        if (p0 == null || p0.getLeader() != 1) {
+            System.out.println("\n⚠ A partição 0 precisa ter o broker 1 como líder para este teste.");
+            return;
+        }
+
+        System.out.println("\n=== 2. PRODUCE na partição 0 pelo líder (broker 1) ===");
+        for (String texto : new String[]{"antes #1", "antes #2", "antes #3"}) {
+            produce(9091, texto);
+        }
+
+        System.out.println("\n=== 3. Réplica no broker 2 (deve ter as mesmas mensagens) ===");
+        printFetch(send(9092, Protocol.encodeFetchRequest("pedidos", 0, 0, 100000)));
+
+        System.out.println("\n>>> Agora PARE o Broker 1 no IntelliJ e aperte ENTER aqui no console...");
+        System.in.read();
+
+        System.out.println("=== 4. Esperando o broker 2 assumir a partição 0 ===");
+        // o ZooKeeper pode levar até 30 s (SESSION_TIMEOUT) para perceber que o broker 1 morreu
+        boolean assumiu = false;
+        for (int tentativa = 1; tentativa <= 45; tentativa++) {
+            Protocol.ProduceResult r = Protocol.decodeProduceResponse(
+                    send(9092, Protocol.encodeProduceRequest("pedidos", 0, "depois #1".getBytes(StandardCharsets.UTF_8))));
+            if (r.isSuccess()) {
+                System.out.println("  tentativa " + tentativa + ": \"depois #1\" → offset " + r.getOffset() + " ✅");
+                assumiu = true;
+                break;
+            }
+            System.out.println("  tentativa " + tentativa + ": " + r.getError());
+            Thread.sleep(1000);
+        }
+        if (!assumiu) {
+            System.out.println("\n⚠ O broker 2 não assumiu em 45 s. Confira o log dele.");
+            return;
+        }
+
+        System.out.println("\n=== 5. Mais PRODUCE pelo novo líder (broker 2) ===");
+        produce(9092, "depois #2");
+        produce(9092, "depois #3");
+
+        System.out.println("\n=== 6. FETCH no broker 2: antes e depois da queda, na sequência ===");
+        printFetch(send(9092, Protocol.encodeFetchRequest("pedidos", 0, 0, 100000)));
+
+        System.out.println("\n=== 7. Líderes depois do failover ===");
+        printLeaders(9092);
+    }
+
+    static void produce(int port, String texto) throws IOException {
+        Protocol.ProduceResult r = Protocol.decodeProduceResponse(
+                send(port, Protocol.encodeProduceRequest("pedidos", 0, texto.getBytes(StandardCharsets.UTF_8))));
+        System.out.println("  \"" + texto + "\" → offset " + r.getOffset() + " | erro: " + r.getError());
+    }
+
+    static Protocol.PartitionMetadata partition0(int port) throws IOException {
+        Protocol.MetadataResult result = Protocol.decodeMetadataResponse(send(port, Protocol.encodeMetadataRequest()));
+        for (Protocol.TopicMetadata t : result.getTopics()) {
+            if (t.getName().equals("pedidos")) {
+                for (Protocol.PartitionMetadata p : t.getPartitions()) {
+                    if (p.getId() == 0) return p;
+                }
+            }
+        }
+        return null;
+    }
+
+    static void printLeaders(int port) throws IOException {
+        Protocol.MetadataResult result = Protocol.decodeMetadataResponse(send(port, Protocol.encodeMetadataRequest()));
+        if (!result.isSuccess()) {
+            System.out.println("  erro: " + result.getError());
+            return;
+        }
+        for (Protocol.TopicMetadata t : result.getTopics()) {
+            for (Protocol.PartitionMetadata p : t.getPartitions()) {
+                System.out.println("  " + t.getName() + " partição " + p.getId() + " → líder " + p.getLeader() + ", réplicas " + p.getReplicas());
+            }
+        }
+    }
+
+    // testes das partes 4 e 5a
+    static void testesBasicos() throws IOException {
         System.out.println("=== 1. PRODUCE na partição 0 pelo líder (broker 1) ===");
         for (String texto : new String[]{"pedido #1", "pedido #2", "pedido #3"}) {
             byte[] msg = texto.getBytes(StandardCharsets.UTF_8);
