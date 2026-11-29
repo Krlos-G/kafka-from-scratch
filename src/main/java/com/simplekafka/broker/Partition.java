@@ -59,6 +59,10 @@ public class Partition {
         return baseDir;
     }
 
+    public long getNextOffset() {
+        return nextOffset.get();
+    }
+
     private void initialize() throws IOException {
 
         File dir = new File(baseDir);

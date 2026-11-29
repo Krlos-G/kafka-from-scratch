@@ -1,5 +1,6 @@
 package com.simplekafka.broker;
 
+import io.netty.buffer.ByteBuf;
 import org.apache.zookeeper.KeeperException;
 
 import java.io.File;
@@ -22,7 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
-import static com.simplekafka.broker.Protocol.CREATE_TOPIC;
+import static com.simplekafka.broker.Protocol.*;
 
 public class SimpleKafkaBroker {
 
@@ -218,12 +219,87 @@ public class SimpleKafkaBroker {
 
     private void handleProduceRequest(SocketChannel clientChannel, ByteBuffer buffer) throws IOException {
 
-        Protocol.sendErrorResponse(clientChannel, "PRODUCE not implemented yet");
+        try {
+            short len = buffer.getShort();
+            byte [] bytes = new byte[len];
+            buffer.get(bytes);
+            String topico = new String(bytes, StandardCharsets.UTF_8);
+            int partitionId = buffer.getInt();
+            int messageLength = buffer.getInt();
+            byte [] message = new byte[messageLength];
+            buffer.get(message);
+
+            Map<Integer, Partition> partitions = topics.get(topico);
+            if (partitions == null) {
+                Protocol.sendErrorResponse(clientChannel, "Unknow Topic " + topico);
+                return;
+            }
+            Partition partition = partitions.get(partitionId);
+            if (partition == null) {
+                Protocol.sendErrorResponse(clientChannel, "Partition " + partitionId + " not found on broker " + brokerId);
+                return;
+            }
+            if (partition.getLeader() != brokerId) {
+                Protocol.sendErrorResponse(clientChannel, "Not the leader for Partition " + partitionId + " leader is " + partition.getLeader());
+                return;
+            }
+
+            long offset = partition.append(message);
+            replicateToFollowers(topico, partition, message, offset);
+
+            ByteBuffer buf = ByteBuffer.allocate(1 + 8 );
+            buf.put(PRODUCE_RESPONSE);
+            buf.putLong(offset);
+            buf.flip();
+            while (buf.hasRemaining()) {
+                clientChannel.write(buf);
+            }
+        } catch (Exception e) {
+            Protocol.sendErrorResponse(clientChannel, "Produce Failed: " + e.getMessage());
+        }
     }
 
     private void handleFetchRequest(SocketChannel clientChannel, ByteBuffer buffer) throws IOException {
 
-        Protocol.sendErrorResponse(clientChannel, "FETCH not implemented yet");
+        try {
+            short len = buffer.getShort();
+            byte [] bytes = new byte[len];
+            buffer.get(bytes);
+            String topico = new String(bytes, StandardCharsets.UTF_8);
+            int partitionId = buffer.getInt();
+            long offset = buffer.getLong();
+            int maxBytes = buffer.getInt();
+            Map<Integer, Partition> partitions = topics.get(topico);
+            if (partitions == null) {
+                Protocol.sendErrorResponse(clientChannel, "Unknow Topic " + topico);
+                return;
+            }
+            Partition partition = partitions.get(partitionId);
+            if (partition == null) {
+                Protocol.sendErrorResponse(clientChannel, "Partition " + partitionId + " not found on broker " + brokerId);
+                return;
+            }
+            List<byte[]> messages = partition.readMessages(offset, maxBytes);
+
+            int size = 1 + 4;
+            for (byte[] m : messages) {
+                size += 8 + 4 + m.length;
+            }
+            ByteBuffer response = ByteBuffer.allocate(size);
+            response.put(FETCH_RESPONSE);
+            response.putInt(messages.size());
+            for (int i = 0; i < messages.size(); i++) {
+                response.putLong(offset + i);
+                response.putInt(messages.get(i).length);
+                response.put(messages.get(i));
+            }
+            response.flip();
+            while (response.hasRemaining()) {
+                clientChannel.write(response);
+            }
+        } catch (Exception e) {
+            Protocol.sendErrorResponse(clientChannel, "Fetch Failed: " + e.getMessage());
+        }
     }
 
     private void handleMetadataRequest(SocketChannel clientChannel, ByteBuffer buffer) throws IOException {
@@ -375,7 +451,73 @@ public class SimpleKafkaBroker {
 
     private void handleReplicateRequest(SocketChannel clientChannel, ByteBuffer buffer) throws IOException {
 
-        Protocol.sendErrorResponse(clientChannel, "REPLICATE not implemented yet");
+        try {
+            short len = buffer.getShort();
+            byte [] bytes = new byte[len];
+            buffer.get(bytes);
+            String topic = new String(bytes, StandardCharsets.UTF_8);
+            int partitionId = buffer.getInt();
+            long offset = buffer.getLong();
+            int messageLength = buffer.getInt();
+            byte [] message = new byte[messageLength];
+            buffer.get(message);
+            Map<Integer, Partition> partitions = topics.get(topic);
+            if (partitions == null) {
+                Protocol.sendErrorResponse(clientChannel, "Unknow Topic " + topic);
+                return;
+            }
+            Partition partition = partitions.get(partitionId);
+            if (partition == null) {
+                Protocol.sendErrorResponse(clientChannel, "Partition " + partitionId + " not found on broker " + brokerId);
+                return;
+            }
+            if (offset != partition.getNextOffset()) {
+                Protocol.sendErrorResponse(clientChannel, "Out of order replica: expected " + partition.getNextOffset() + ", got " + offset);
+                return;
+            }
+            partition.append(message);
+            ByteBuffer buf = ByteBuffer.allocate(1 + 8);
+            buf.put(REPLICATE_RESPONSE);
+            buf.putLong(offset);
+            buf.flip();
+            while (buf.hasRemaining()) {
+                clientChannel.write(buf);
+            }
+        } catch (Exception e) {
+            Protocol.sendErrorResponse(clientChannel, "Failed to send replica: " + e.getMessage());
+        }
+    }
+
+    private void replicateToFollowers(String topic, Partition partition, byte[] message, long offset){
+
+        for (int followerId : partition.getFollowers()) {
+            BrokerInfo follower = clusterMetadata.get(followerId);
+            if (follower == null) {
+                LOGGER.warning("Follower " + followerId + " not found");
+                continue;
+            }
+            try (SocketChannel ch = SocketChannel.open(new InetSocketAddress(follower.getHost(), follower.getPort()))) {
+                ByteBuffer  msg  = Protocol.encodeReplicateRequest(topic, partition.getId(), offset, message);
+                while (msg.hasRemaining()) {
+                    ch.write(msg);
+                }
+                ByteBuffer ack = ByteBuffer.allocate(1024);
+                ch.read(ack);
+                ack.flip();
+                byte type = ack.get();
+                if (type == REPLICATE_RESPONSE) {
+                    LOGGER.info("Replicated offset: " + offset + " to broker: " + followerId);
+                } else {
+                    short len = ack.getShort();
+                    byte [] bytes = new byte[len];
+                    ack.get(bytes);
+                    String text = new String(bytes, StandardCharsets.UTF_8);
+                    LOGGER.warning("Error: " + text + " Unknown replicated offset: " + offset + " to broker: " + followerId);
+                }
+            } catch (IOException e) {
+                LOGGER.log(Level.WARNING, "Failed to handle replicate request", e);
+            }
+        }
     }
 
     private void handleTopicNotification(SocketChannel clientChannel, ByteBuffer buffer) throws IOException {
@@ -493,5 +635,6 @@ public class SimpleKafkaBroker {
         SimpleKafkaBroker broker = new SimpleKafkaBroker(brokerId, "localhost", port, zkPort);
         broker.start();
         Runtime.getRuntime().addShutdownHook(new Thread(broker::stop));
+
     }
 }

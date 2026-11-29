@@ -23,6 +23,7 @@ public class Protocol {
     public static final byte METADATA_RESPONSE = 0x13;
     public static final byte ERROR_RESPONSE = 0x14;
     public static final byte CREATE_TOPIC_RESPONSE = 0x15;
+    public static final byte REPLICATE_RESPONSE = 0x16;
 
     public static ByteBuffer encodeProduceRequest(String topic, int partition, byte[] message){
         // layout: [1 tipo][2 tam. tópico][N tópico][4 partição][4 tam. msg][M msg]
